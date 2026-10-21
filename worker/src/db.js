@@ -1,3 +1,5 @@
+import { readWithRetry } from "./read-retry.js";
+
 function required(name) {
   const value = process.env[name];
   if (!value) throw new Error(`${name} is empty`);
@@ -5,19 +7,23 @@ function required(name) {
 }
 
 async function rest(path, { method = "GET", body, prefer } = {}) {
-  const response = await fetch(`${required("SUPABASE_URL")}/rest/v1/${path}`, {
-    method,
-    headers: {
-      apikey: required("SUPABASE_SERVICE_ROLE_KEY"),
-      authorization: `Bearer ${required("SUPABASE_SERVICE_ROLE_KEY")}`,
-      "content-type": "application/json",
-      prefer: prefer || "return=representation",
-    },
-    body: body ? JSON.stringify(body) : undefined,
-  });
-  const text = await response.text();
-  if (!response.ok) throw new Error(text || response.statusText);
-  return text ? JSON.parse(text) : null;
+  const request = async () => {
+    const response = await fetch(`${required("SUPABASE_URL")}/rest/v1/${path}`, {
+      method,
+      headers: {
+        apikey: required("SUPABASE_SERVICE_ROLE_KEY"),
+        authorization: `Bearer ${required("SUPABASE_SERVICE_ROLE_KEY")}`,
+        "content-type": "application/json",
+        prefer: prefer || "return=representation",
+      },
+      body: body ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(15_000),
+    });
+    const text = await response.text();
+    if (!response.ok) throw Object.assign(new Error(text || response.statusText), { status: response.status });
+    return text ? JSON.parse(text) : null;
+  };
+  return method === "GET" ? readWithRetry(request) : request();
 }
 
 export function dbGet(path) {

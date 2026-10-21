@@ -56,3 +56,16 @@ export function startHeartbeat({ path = heartbeatPath, intervalMs = 10_000 } = {
   timer.unref();
   return () => clearInterval(timer);
 }
+
+export function healthTransition(previous, problem, { networkFailure = false, now = Date.now() } = {}) {
+  const failures = problem ? (previous.failures || 0) + 1 : 0;
+  const successes = problem ? 0 : (previous.successes || 0) + 1;
+  const confirmed = problem && (!networkFailure || failures >= 3);
+  const alertDue = Boolean(confirmed && (problem !== previous.problem ||
+    now - Date.parse(previous.sentAt || 0) > 60 * 60_000));
+  const recoveryDue = Boolean(!problem && previous.problem && successes >= 2);
+  return { alertDue, recoveryDue, state: {
+    ...previous, failures, successes,
+    ...(alertDue || recoveryDue ? { problem, sentAt: new Date(now).toISOString() } : {}),
+  } };
+}

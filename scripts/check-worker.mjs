@@ -1,5 +1,7 @@
 #!/usr/bin/env node
-import { heartbeatPath, heartbeatProblem, queueProblem, readJson, writeJson } from "../worker/src/health.js";
+import { heartbeatPath, heartbeatProblem, queueProblem, readJson, writeJson, healthTransition } from "../worker/src/health.js";
+import { dbGet } from "../worker/src/db.js";
+import { networkErrorCode } from "../worker/src/read-retry.js";
 
 const mode = process.argv[2] || "monitor";
 const heartbeat = await readJson(heartbeatPath);
@@ -15,6 +17,7 @@ if (mode !== "monitor") throw new Error("Usage: check-worker.mjs [startup PID|mo
 
 const statePath = process.env.WORKER_ALERT_STATE_PATH || "/var/lib/ai-family/worker-alert-state.json";
 let problem = heartbeatProblem(heartbeat);
+let networkFailure = false;
 if (!problem) {
   try {
     process.kill(heartbeat.pid, 0);
@@ -24,27 +27,18 @@ if (!problem) {
 }
 if (!problem) {
   try {
-    const response = await fetch(
-      `${process.env.SUPABASE_URL}/rest/v1/agent_jobs?source=eq.telegram&status=in.(queued,running)&select=id,status,created_at,started_at,not_before&order=created_at.asc&limit=1000`,
-      {
-        headers: {
-          apikey: process.env.SUPABASE_SERVICE_ROLE_KEY,
-          authorization: `Bearer ${process.env.SUPABASE_SERVICE_ROLE_KEY}`,
-        },
-        signal: AbortSignal.timeout(15_000),
-      },
-    );
-    if (!response.ok) throw new Error(`Supabase HTTP ${response.status}`);
-    problem = queueProblem(await response.json());
+    problem = queueProblem(await dbGet(
+      "agent_jobs?source=eq.telegram&status=in.(queued,running)&select=id,status,created_at,started_at,not_before&order=created_at.asc&limit=1000",
+    ));
   } catch (error) {
-    problem = `не удалось проверить очередь: ${error.message}`;
+    networkFailure = true;
+    problem = "не удалось проверить очередь: Supabase недоступен";
+    console.error(`Queue check failed after retries: ${networkErrorCode(error)}${error.status ? ` HTTP ${error.status}` : ""}`);
   }
 }
 
 const previous = await readJson(statePath) || { problem: null, sentAt: null };
-const now = Date.now();
-const alertDue = problem && (problem !== previous.problem || now - Date.parse(previous.sentAt || 0) > 60 * 60_000);
-const recoveryDue = !problem && previous.problem;
+const { alertDue, recoveryDue, state } = healthTransition(previous, problem, { networkFailure });
 if (alertDue || recoveryDue) {
   const explicit = process.env.TELEGRAM_ALERT_CHAT_ID;
   const allowed = (process.env.TELEGRAM_ALLOWED_USER_IDS || "").split(",").map((id) => id.trim()).filter(Boolean);
@@ -61,8 +55,9 @@ if (alertDue || recoveryDue) {
     signal: AbortSignal.timeout(10_000),
   });
   if (!response.ok || !(await response.json()).ok) throw new Error("Telegram health notification failed");
-  await writeJson(statePath, { problem, sentAt: new Date().toISOString() });
+  await writeJson(statePath, state);
   console.log(problem ? `Health alert sent: ${problem}` : "Health recovery sent");
 } else {
-  console.log(problem ? `Health issue already reported: ${problem}` : "Worker and queue healthy");
+  await writeJson(statePath, state);
+  console.log(problem ? `Health issue (${state.failures} consecutive checks): ${problem}` : "Worker and queue healthy");
 }
