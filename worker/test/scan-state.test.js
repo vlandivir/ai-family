@@ -179,6 +179,8 @@ test("initial rejection logs its reason and never enters the notification queue"
   assert.deepEqual(saved().notifications, []);
   assert.equal(events.at(-1).result, "excluded");
   assert.equal(events.at(-1).details.reason, "Первый этаж");
+  assert.equal(events.at(-1).details.taskKind, "new");
+  assert.equal(events.at(-1).details.scenario, "living");
   const restarted = normalizeScanState(saved(), now + dayMs * 5);
   enqueueTasks(restarted, [task("excluded")]);
   assert.equal(restarted.queue.length, 0);
@@ -208,7 +210,49 @@ test("queue status is published as one project snapshot", async () => {
   assert.equal(call[1].project_id, "project");
   assert.equal(call[1].queue_total, 1);
   assert.equal(call[1].by_scenario.living.ready, 1);
+  assert.equal(call[1].segments.apartments.total, 1);
+  assert.equal(call[1].segments.houses.total, 0);
   assert.equal(call[2], "project_id");
+});
+
+test("weekly house schedule survives restoration while apartments remain daily", () => {
+  const checked = new Date(now - 2 * dayMs).toISOString();
+  const rows = ["houses", "living"].map(category => ({ id: category, status: "fit",
+    source_url: `https://4zida.rs/${category}`, details: { category, availabilityCheckedAt: checked } }));
+  const tasks = catalogTasks(rows);
+  assert.equal(tasks.find(t => t.scenario === "houses").availableAt, now + 5 * dayMs);
+  const state = normalizeScanState({ queue: tasks, checkedUrls: Object.fromEntries(rows.map(row => [row.source_url, checked])) }, now);
+  const snapshot = queueSnapshot(state, now);
+  assert.equal(snapshot.segments.apartments.ready, 1);
+  assert.equal(snapshot.segments.houses.ready, 0);
+  assert.equal(snapshot.segments.houses.waiting, 1);
+  assert.equal(claimTask(state, now).scenario, "living");
+  finishTask(state, state.activeTask);
+  assert.equal(claimTask(state, now + 5 * dayMs - 1), null);
+  assert.equal(claimTask(state, now + 5 * dayMs).scenario, "houses");
+});
+
+test("new houses precede old houses but every apartment goes first", () => {
+  const state = normalizeScanState({ queue: [
+    { kind: "existing", scenario: "houses", url: "https://4zida.rs/old-house" },
+    { kind: "new", scenario: "houses", url: "https://4zida.rs/new-house" },
+    { kind: "existing", scenario: "living", priority: 3, url: "https://4zida.rs/apartment" },
+  ] }, now);
+  const order = [];
+  while (true) { const t = claimTask(state, now); if (!t) break; order.push(t.url); finishTask(state, t); }
+  assert.deepEqual(order, ["https://4zida.rs/apartment", "https://4zida.rs/new-house", "https://4zida.rs/old-house"]);
+});
+
+test("house checker enforces seven days before fetching and supplies a weekly recheck", async () => {
+  let hours;
+  for (const age of [2, 7]) {
+    await checkTask({ kind: "existing", scenario: "houses", listingId: "house", url: "https://4zida.rs/house" }, {}, "project", {
+      now: () => now,
+      get: async () => [{ status: "fit", details: { category: "houses", availabilityCheckedAt: new Date(now - age * dayMs).toISOString() } }],
+      check: async (rows, interval) => { hours = interval; return []; },
+    });
+    assert.equal(hours, age === 2 ? undefined : 168);
+  }
 });
 
 test("ready tasks follow category priority in a restored mixed queue", () => {

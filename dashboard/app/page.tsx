@@ -3,6 +3,8 @@ import { dashboardData } from "@/lib/data";
 import type { Artifact } from "@/lib/data";
 import { ChatScroll } from "./chat-scroll";
 import { Refresh } from "./refresh";
+import { ApartmentFunnel, QueuePanel, ScanLog } from "./scan-panels";
+import { isHouseEvent } from "@/lib/scan-summary";
 
 export const dynamic = "force-dynamic";
 
@@ -23,19 +25,6 @@ const labels: Record<string, string> = {
   queued: "В очереди", running: "В работе", succeeded: "Готово",
   failed: "Ошибка", cancelled: "Отменено", idle: "Нет задач", stalled: "Задержка",
 };
-const scanActions: Record<string, string> = {
-  search_page: "Поиск объявлений", candidate: "Проверка ссылки",
-  recheck: "Проверка известного объявления", analyze: "Разбор нового объявления",
-};
-const scanResults: Record<string, string> = {
-  started: "Начато", finished: "Завершено",
-  scanned: "Страница проверена", no_listing_links: "Ссылки на объявления не найдены", http_error: "Ошибка HTTP", fetch_error: "Сайт не ответил",
-  over_budget: "Выше бюджета", pending: "В очереди на разбор", removed: "Объявление снято",
-  price_unknown: "Цена не найдена", price_changed: "Цена изменилась", unchanged: "Без изменений",
-  processed: "Карточка обработана", failed: "Разбор не удался",
-  excluded: "Исключён при отборе", reference: "Только ориентир", not_listing: "Не объявление", updated: "Объект изменился",
-};
-const scenarioLabels: Record<string, string> = { rental: "Аренда", living: "Квартиры", newbuild: "Новостройки", houses: "Дома" };
 
 function content(text: string) {
   return text.split(/(https?:\/\/[^\s<>]+)/g).map((part, index) =>
@@ -65,7 +54,7 @@ export default async function Home({ searchParams }: { searchParams: Promise<{ c
   const user = await allowedUser();
   if (!user) return <main className="gate"><div className="gate-card"><div className="brand-mark">◈</div><p className="eyebrow">AI FAMILY / МОНИТОРИНГ</p><h1>Работа семьи<br />в одном месте.</h1><p className="gate-desc">Войдите через разрешённый Google аккаунт, чтобы видеть состояние всех задач и диалогов.</p><a className="google-button" href="/auth/login"><span className="google-g">G</span> Войти через Google <span aria-hidden>↗</span></a><p className="gate-note">Доступ есть только у адресов из настроек.</p></div></main>;
 
-  const { branches, scanEvents, queueStatuses, totalJobs, updatedAt } = await dashboardData(user.email!);
+  const { branches, scanEvents, queueStatuses, dailyFunnel, totalJobs, updatedAt } = await dashboardData(user.email!);
   const mediaReady = Boolean(process.env.HETZNER_S3_ENDPOINT && process.env.HETZNER_S3_BUCKET &&
     process.env.HETZNER_S3_ACCESS_KEY && process.env.HETZNER_S3_SECRET_KEY);
   const { chat } = await searchParams;
@@ -80,7 +69,14 @@ export default async function Home({ searchParams }: { searchParams: Promise<{ c
 
   return <main className="shell">
     <header className="topbar"><div className="brand"><span className="brand-mark">◈</span><div><strong>AI Family</strong><small>Диалоги и задачи</small></div></div><div className="top-actions"><span className="user-email">{user.email}</span><form action="/auth/logout" method="post"><button className="logout">Выйти</button></form></div></header>
-    <section className="dialogue-intro"><div><p className="eyebrow">TELEGRAM / АГЕНТЫ</p><h1>Диалоги</h1><p>Сообщения семьи, ответы бота и ход обработки в каждой ветке.</p></div><div className="intro-actions"><small>Обновлено {time(updatedAt)}</small><Refresh /></div></section>
+    <nav className="section-nav" aria-label="Разделы"><a href="#apartments">Квартиры</a><a href="#houses">Дома</a><a href="#dialogues">Диалоги</a></nav>
+    <ApartmentFunnel rows={dailyFunnel} />
+    <QueuePanel statuses={queueStatuses} segment="apartments" />
+    <details id="houses" className="houses-section"><summary><span>Дома · фоновый мониторинг</span><span>Раз в неделю · раскрыть</span></summary>
+      <QueuePanel statuses={queueStatuses} segment="houses" />
+      <ScanLog events={scanEvents.filter(isHouseEvent)} houses />
+    </details>
+    <section id="dialogues" className="dialogue-intro"><div><p className="eyebrow">TELEGRAM / АГЕНТЫ</p><h1>Диалоги</h1><p>Сообщения семьи, ответы бота и ход обработки в каждой ветке.</p></div><div className="intro-actions"><small>Обновлено {time(updatedAt)}</small><Refresh /></div></section>
     <section className="dialogue-stats" aria-label="Сводка"><span><b>{branches.length}</b> ветки</span><span><b>{running}</b> в работе</span><span><b>{queued}</b> в очереди</span><span><b>{stalled}</b> задерживаются</span><span><b>{failed}</b> с ошибкой</span><span><b>{totalJobs}</b> задач всего</span></section>
     <div className="dialogue-layout">
       <aside className="dialogue-list" aria-label="Диалоги"><div className="dialogue-list-head"><strong>Все ветки</strong><span>{branches.length}</span></div>
@@ -110,39 +106,7 @@ export default async function Home({ searchParams }: { searchParams: Promise<{ c
         </> : <div className="conversation-empty">Диалоги появятся после первого сообщения боту.</div>}
       </section>
     </div>
-    <section className="queue-section" aria-label="Текущая очередь обхода">
-      <div className="scan-heading"><div><p className="eyebrow">КВАРТИРЫ / ОЧЕРЕДЬ</p><h2>Текущая очередь</h2><p>Что готово к проверке, что ждёт суточного интервала и как расходуются квоты.</p></div></div>
-      {queueStatuses.length ? queueStatuses.map((status) => <article className="queue-card" key={status.project_id}>
-        <div className="queue-card-head"><div><strong>{status.projectName}</strong><small>Обновлено {time(status.updated_at)}</small></div><span>{status.queue_total} задач</span></div>
-        <div className="queue-metrics"><span><b>{status.ready_now}</b> готовы сейчас</span><span><b>{status.waiting}</b> ждут</span><span><b>{status.apartment_used}/{status.apartment_limit}</b> квартиры сегодня</span><span><b>{status.house_used}/{status.house_limit}</b> дома сегодня</span><span><b>{status.dismissed_total}</b> ссылок исключено навсегда</span></div>
-        {status.active_task?.url && <div className="queue-active"><strong>Сейчас проверяется:</strong> <a href={status.active_task.url} target="_blank" rel="noopener noreferrer">{scenarioLabels[status.active_task.scenario || ""] || status.active_task.scenario || "объявление"}</a></div>}
-        {status.search_state && <div className="queue-active"><strong>Поиск идёт:</strong> проверено страниц {status.search_state.visited || 0}, осталось {status.search_state.remaining || 0}</div>}
-        <div className="queue-groups">
-          <div><h3>По типу</h3>{Object.entries(status.by_scenario || {}).map(([name, group]) => <p key={name}><strong>{scenarioLabels[name] || name}</strong><span>{group.total} всего · {group.ready} готовы · {group.waiting} ждут<br />{group.new} новых · {group.existing} старых</span></p>)}</div>
-          <div><h3>По источнику</h3>{Object.entries(status.by_source || {}).map(([name, group]) => <p key={name}><strong>{name}</strong><span>{group.total} всего · {group.ready} готовы · {group.waiting} ждут<br />{group.new} новых · {group.existing} старых</span></p>)}</div>
-        </div>
-      </article>) : <p className="scan-empty">Состояние появится после запуска обновлённого агента.</p>}
-    </section>
-    <section className="scan-section" aria-label="Журнал обхода">
-      <div className="scan-heading"><div><p className="eyebrow">КВАРТИРЫ / ОБХОД</p><h2>Журнал проверки объявлений</h2><p>Последние 100 действий поиска и проверки карточек.</p></div><span>{scanEvents.length} записей</span></div>
-      <div className="scan-list">
-        {scanEvents.length ? scanEvents.map((event) => {
-          const failed = Boolean(event.error) || event.result === "failed" || event.result === "fetch_error" || event.result === "http_error";
-          const url = /^https?:\/\//i.test(event.source_url) ? event.source_url : null;
-          return <article className="scan-entry" key={event.id}>
-            <time dateTime={event.created_at}>{time(event.created_at)}</time>
-            <div className="scan-entry-main"><div className="scan-entry-label"><strong>{scanActions[event.action] || event.action}</strong><span>{event.projectName}</span></div>
-              <small>{event.details?.agent === "search" || event.action === "search_page" ? "Агент поиска" : "Агент проверки"}</small>
-              {url ? <a href={url} target="_blank" rel="noopener noreferrer">{event.source_url}</a> : <span>{event.source_url}</span>}
-              {event.error && <p className="scan-error">{event.error}</p>}
-              {event.details?.reason && <small>{event.details.reason}</small>}
-              {event.details?.foundCount != null && <small>Найдено: {event.details.foundCount} · добавлено в очередь: {event.details.queuedCount || 0}</small>}
-            </div>
-            <div className="scan-entry-result"><span className={failed ? "scan-failed" : "scan-ok"}>{scanResults[event.result] || event.result}</span>{event.http_status != null && <small>HTTP {event.http_status}</small>}</div>
-          </article>;
-        }) : <p className="scan-empty">Записи появятся после следующего обхода.</p>}
-      </div>
-    </section>
+    <ScanLog events={scanEvents.filter(event => !isHouseEvent(event))} />
     <footer>AI FAMILY <span>·</span> ВРЕМЯ — БЕЛГРАД</footer>
   </main>;
 }

@@ -34,6 +34,10 @@ export function houseTask(task) {
   return scenarioPriority(task) === scenarioOrder.indexOf("houses");
 }
 
+export function recheckInterval(task) {
+  return houseTask(task) ? 7 * dayMs : dayMs;
+}
+
 export function canonicalUrl(value) {
   try {
     const url = new URL(value);
@@ -138,7 +142,7 @@ export function enqueueTasks(state, tasks) {
 export function taskDueAt(state, task) {
   return Math.max(task.availableAt || 0, ...taskUrls(task).map(url => {
     const checked = Date.parse(state.checkedUrls[url]);
-    return Number.isFinite(checked) ? checked + dayMs : 0;
+    return Number.isFinite(checked) ? checked + (task.kind === "existing" ? recheckInterval(task) : dayMs) : 0;
   }));
 }
 
@@ -188,6 +192,11 @@ export function queueSnapshot(state, now = Date.now()) {
   const apartmentUsed = state.analyzedOn === date ? state.apartmentAnalyzed || 0 : 0;
   const houseUsed = state.analyzedOn === date ? state.houseAnalyzed || 0 : 0;
   const bySource = {}, byScenario = {};
+  const segments = Object.fromEntries(["apartments", "houses"].map(name => [name, {
+    total: 0, ready: 0, waiting: 0, new: 0, existing: 0, bySource: {}, byScenario: {},
+    activeTask: state.activeTask && houseTask(state.activeTask) === (name === "houses") ? state.activeTask : null,
+    searchRemaining: (state.searchRun?.remaining || []).filter(task => houseTask(task) === (name === "houses")).length,
+  }]));
   let ready = 0;
   for (const task of state.queue) {
     const scenario = task.scenario || scenarioOrder[scenarioPriority(task)] || "other";
@@ -195,7 +204,11 @@ export function queueSnapshot(state, now = Date.now()) {
     const quotaBlocked = task.kind === "new" && (houseTask(task) ? houseUsed >= dailyHouseAnalysisLimit : apartmentUsed >= dailyAnalysisLimit);
     const taskReady = taskDueAt(state, task) <= now && !quotaBlocked;
     if (taskReady) ready++;
-    for (const [group, key] of [[bySource, source], [byScenario, scenario]]) {
+    const segment = segments[houseTask(task) ? "houses" : "apartments"];
+    segment.total++;
+    segment[taskReady ? "ready" : "waiting"]++;
+    segment[task.kind === "new" ? "new" : "existing"]++;
+    for (const [group, key] of [[bySource, source], [byScenario, scenario], [segment.bySource, source], [segment.byScenario, scenario]]) {
       group[key] ||= { total: 0, ready: 0, waiting: 0, new: 0, existing: 0 };
       group[key].total++;
       group[key][taskReady ? "ready" : "waiting"]++;
@@ -216,6 +229,7 @@ export function queueSnapshot(state, now = Date.now()) {
     searchState: state.searchRun ? { remaining: state.searchRun.remaining.length, visited: state.searchRun.visited.length } : null,
     bySource,
     byScenario,
+    segments,
   };
 }
 
@@ -226,7 +240,7 @@ export function finishTask(state, task, { retry = false, notifications = [] } = 
 }
 
 export function taskPriority(task) {
-  if ((task.scenario || '').includes('houses') || /prodaja-kuca/.test(task.url)) return 4;
+  if (houseTask(task)) return task.kind === 'new' ? 4 : 5;
   return task.kind === 'new' ? 0 : task.priority ?? 2;
 }
 

@@ -376,13 +376,13 @@ async function saveScannedListing(projectId, url, card, prose, scan, { get, inse
     const previous = numberOrNull(current.asking_price_eur);
     const priceChanged = previous != null && row.asking_price_eur != null && previous !== row.asking_price_eur;
     const heading = priceChanged ? `Цена изменилась: ${previous.toLocaleString("ru-RU")} € → ${row.asking_price_eur.toLocaleString("ru-RU")} €` : "Объект изменился";
-    return { scanResult: changed ? "updated" : "unchanged", reason,
+    return { scanResult: changed ? "updated" : "unchanged", decision: saved.status, reason,
       notification: saved.details?.category !== "houses" && current.details?.category !== "houses" && wasInteresting && changed ? [heading, cardText(saved), prose].filter(Boolean).join("\n\n") : null };
   }
   row.source_urls = [url];
   row.details = scannedDetails(row.details, row.asking_price_eur, url, scan.checkedAt);
   const saved = { ...row, ...(await insert("listings", row))[0] };
-  return { scanResult: "processed", notification: saved.details?.category === "houses" ? null : [cardText(saved), prose].filter(Boolean).join("\n\n") };
+  return { scanResult: "processed", decision: saved.status, notification: saved.details?.category === "houses" ? null : [cardText(saved), prose].filter(Boolean).join("\n\n") };
 }
 
 async function knownListings(projectId, get = dbGet) {

@@ -6,7 +6,7 @@ import { interestingListing, priceRejected, catalogPriority, scanBudgetEur } fro
 import { extractListingPhotos } from "./listing-photos.js";
 import { sendMessage } from "./telegram/poll.js";
 import { cardText } from "./catalog-lookup.js";
-import { canonicalUrl, checkedTime, claimTask, createScanStore, dayMs, dismissTask, enqueueTasks, finishTask, queueSnapshot, searchSlot, blockedScanUrl, scenarioPriority, informationPage } from "./scan-state.js";
+import { canonicalUrl, checkedTime, claimTask, createScanStore, dayMs, dismissTask, enqueueTasks, finishTask, queueSnapshot, searchSlot, blockedScanUrl, scenarioPriority, informationPage, recheckInterval } from "./scan-state.js";
 import { createScanRequestGate } from "./scan-rate-limit.js";
 export { canonicalUrl, dailyAnalysisLimit } from "./scan-state.js";
 
@@ -41,6 +41,7 @@ export async function publishQueueStatus(projectId, store, { upsert = dbUpsert, 
       search_state: snapshot.searchState,
       by_source: snapshot.bySource,
       by_scenario: snapshot.byScenario,
+      segments: snapshot.segments,
     }, "project_id");
   } catch (error) {
     console.error("scan queue status", error.message);
@@ -259,7 +260,7 @@ export function catalogTasks(rows) {
   return rows.filter(row => catalogPriority(row) !== null && !blockedScanUrl(row.source_url) && (row.source_url || row.source_urls?.some(Boolean)))
     .sort((a, b) => checkedTime(a.details) - checkedTime(b.details))
     .map(row => ({ kind: "existing", priority: catalogPriority(row), priceRejected: priceRejected(row), scenario: row.details?.category, listingId: row.id, url: row.source_url || row.source_urls.find(Boolean),
-      sourceUrls: row.source_urls || [], availableAt: checkedTime(row.details) ? checkedTime(row.details) + dayMs : 0 }));
+      sourceUrls: row.source_urls || [], availableAt: checkedTime(row.details) ? checkedTime(row.details) + recheckInterval({ scenario: row.details?.category, url: row.source_url }) : 0 }));
 }
 
 // Follow pagination only within the configured search, preserving all its filters.
@@ -359,7 +360,7 @@ export async function searchSweep(topic, projectId, store, {
     }
     let page, error;
     await request(async () => {
-      await record(projectId, { source_url: entry.url, action: "search_page", result: "started" });
+      await record(projectId, { source_url: entry.url, action: "search_page", result: "started", details: { scenario: entry.scenario } });
       try { page = await fetch(entry.url); } catch (caught) { error = caught; }
     });
     const found = page?.status === 200 ? extractListingUrls(page.html, entry.url) : [];
@@ -381,7 +382,7 @@ export async function searchSweep(topic, projectId, store, {
     await status(projectId, store);
     await record(projectId, { source_url: entry.url, action: "search_page",
       result: error ? "fetch_error" : page.status !== 200 ? "http_error" : found.length ? "scanned" : "no_listing_links",
-      http_status: page?.status, error: error?.message, details: { foundCount: found.length, queuedCount } });
+      http_status: page?.status, error: error?.message, details: { scenario: entry.scenario, foundCount: found.length, queuedCount } });
   }
   return true;
 }
@@ -391,9 +392,10 @@ export async function checkTask(task, topic, projectId, {
 } = {}) {
   if (task.kind === "existing") {
     const row = (await get(`listings?id=eq.${task.listingId}&select=*`))[0];
-    if (!row || row.status === "test" || now() - checkedTime(row.details) < dayMs) return [];
+    const interval = recheckInterval({ scenario: row?.details?.category, url: row?.source_url || task.url });
+    if (!row || row.status === "test" || now() - checkedTime(row.details) < interval) return [];
     if (catalogPriority(row) === null) return [];
-    if (!priceRejected(row)) return check([{ ...row, source_url: row.source_url || task.url }], 24, projectId);
+    if (!priceRejected(row)) return check([{ ...row, source_url: row.source_url || task.url }], interval / 3_600_000, projectId);
     // Reassess price-only exclusions against the current budget and all other criteria.
     task = { ...task, scenario: row.details?.category };
 
@@ -406,7 +408,7 @@ export async function checkTask(task, topic, projectId, {
   } }, task.url);
   if (outcome && typeof outcome === "object") return {
     notifications: outcome.notification ? [outcome.notification] : [],
-    scanResult: outcome.scanResult, details: { reason: outcome.reason },
+    scanResult: outcome.scanResult, details: { reason: outcome.reason, decision: outcome.decision },
   };
   return outcome ? [outcome] : [];
 }
@@ -439,9 +441,10 @@ export async function checkNext(topic, projectId, store, {
   return request(async () => {
     const task = await store.update(state => claimTask(state, now()));
     if (!task) return false;
+    const metadata = { taskKind: task.kind, scenario: task.scenario || (/prodaja-kuca/.test(task.url) ? "houses" : "living") };
     let notifications = [], error, outcome;
     await record(projectId, { source_url: task.url, listing_id: task.listingId,
-      action: task.kind === "new" ? "analyze" : "recheck", result: "started" });
+      action: task.kind === "new" ? "analyze" : "recheck", result: "started", details: metadata });
     await status(projectId, store);
     try {
       outcome = await process(task, topic, projectId);
@@ -459,10 +462,10 @@ export async function checkNext(topic, projectId, store, {
     if (error) {
       console.error("scan check", error.message);
       await record(projectId, { source_url: task.url, listing_id: task.listingId,
-        action: task.kind === "new" ? "analyze" : "recheck", result: "failed", error: error.message });
+        action: task.kind === "new" ? "analyze" : "recheck", result: "failed", error: error.message, details: metadata });
     } else {
       await record(projectId, { source_url: task.url, listing_id: task.listingId,
-        action: task.kind === "new" ? "analyze" : "recheck", result: outcome?.scanResult || (task.kind === "new" ? "processed" : "finished"), details: outcome?.details });
+        action: task.kind === "new" ? "analyze" : "recheck", result: outcome?.scanResult || (task.kind === "new" ? "processed" : "finished"), details: { ...metadata, ...outcome?.details } });
     }
     return true;
   });
