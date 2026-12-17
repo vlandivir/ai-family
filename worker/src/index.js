@@ -6,11 +6,12 @@ import { retryableJobError, startTelegramJobs } from "./agent/jobs.js";
 import { catalogNumberFromMessage, lookupCatalogNumber } from "./catalog-lookup.js";
 import { dbInsert, dbPatch } from "./db.js";
 import { startHeartbeat } from "./health.js";
+import { listOutboxFiles, outboxInstruction, prepareOutbox } from "./outbox.js";
 import { ensureRepo, listingUrl, openConversation, runListing, runQueued } from "./queue.js";
 import { startScan } from "./scan.js";
 import { archiveAttachments, materializeObject, safeFileName } from "./storage.js";
 import { configuredOwnerMcpContextForJob, isOwnerPrivateMessage, ownerThreadsReplyRule, prepareOwnerMcpWorkspace, splitThreadsAnswer } from "./owner-mcp.js";
-import { poll, sendAnswer, sendMessage, setMessageReaction } from "./telegram/poll.js";
+import { poll, sendAnswer, sendMessage, sendOutboxFiles, setMessageReaction } from "./telegram/poll.js";
 import { splitVoiceAnswer, storedVoicePaths, transcribeVoice, voiceInstruction } from "./voice.js";
 
 const topicsPath = join(dirname(fileURLToPath(import.meta.url)), "../config/topics.json");
@@ -92,6 +93,26 @@ async function replyThreadsAnswer(message, answer) {
   await sendAnswer(message.chatId, answer, message.threadId, message.messageId);
 }
 
+async function replyWithOutbox(message, answer, cwd, { ownerMcp = false, replyToMessageId = message.messageId } = {}) {
+  const files = await listOutboxFiles(cwd);
+  try {
+    await sendOutboxFiles(message.chatId, files, message.threadId, replyToMessageId);
+  } catch (error) {
+    console.error("outbox send", error.message);
+    await sendMessage(
+      message.chatId,
+      `Не удалось отправить вложение в Telegram: ${error.message}`,
+      message.threadId,
+      replyToMessageId,
+    );
+  }
+  const text = String(answer || "").trim();
+  if (!text && files.length) return;
+  const target = { ...message, messageId: replyToMessageId };
+  if (ownerMcp) await replyThreadsAnswer(target, answer);
+  else await sendAnswer(message.chatId, answer, message.threadId, replyToMessageId);
+}
+
 async function processTelegramJob(job) {
   const { message, topic, sessionKey: key, url } = job.payload;
   const ownerMcp = configuredOwnerMcpContextForJob(job);
@@ -121,6 +142,8 @@ async function processTelegramJob(job) {
     }
     const cwd = topic.repo ? await ensureRepo(topic.repo, key) : await workspaceFor(key);
     await prepareOwnerMcpWorkspace(cwd, ownerMcp);
+    const outboxDir = await prepareOutbox(cwd);
+    taskTopic.rule = [taskTopic.rule, outboxInstruction(outboxDir)].filter(Boolean).join("\n\n");
     message.filePaths = await saveFiles(artifacts, job.id, cwd);
     message.unavailableFiles = artifacts.filter((item) => item.status === "unavailable").map((item) => item.name);
     const voiceFiles = storedVoicePaths(artifacts, message.filePaths);
@@ -159,14 +182,16 @@ async function processTelegramJob(job) {
         message.messageId,
       );
       const replyText = spoken.transcript ? spoken.answer : answer;
-      if (replyText) {
-        if (ownerMcp) await replyThreadsAnswer({ ...message, messageId: transcriptId || message.messageId }, replyText);
-        else await sendAnswer(message.chatId, replyText, message.threadId, transcriptId || message.messageId);
+      if (replyText || (await listOutboxFiles(cwd)).length) {
+        await replyWithOutbox(
+          message,
+          replyText || "",
+          cwd,
+          { ownerMcp: Boolean(ownerMcp), replyToMessageId: transcriptId || message.messageId },
+        );
       }
-    } else if (ownerMcp) {
-      await replyThreadsAnswer(message, answer);
     } else {
-      await sendAnswer(message.chatId, answer, message.threadId, message.messageId);
+      await replyWithOutbox(message, answer, cwd, { ownerMcp: Boolean(ownerMcp) });
     }
   } catch (error) {
     console.error("job failed", error.message);

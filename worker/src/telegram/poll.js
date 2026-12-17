@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -147,6 +148,67 @@ async function sendPhoto(chatId, png, threadId, replyToMessageId) {
   const response = await fetch(`${api}/bot${token()}/sendPhoto`, { method: "POST", body: form });
   const payload = await response.json();
   if (!payload.ok) throw new Error(payload.description || "sendPhoto");
+}
+
+async function sendLocalMedia(method, field, chatId, filePath, options = {}) {
+  const {
+    threadId,
+    replyToMessageId,
+    caption,
+    fileName = "file",
+    mimeType = "application/octet-stream",
+  } = options;
+  const bytes = options.bytes || await readFile(filePath);
+  const form = new FormData();
+  form.set("chat_id", String(chatId));
+  if (threadId != null) form.set("message_thread_id", String(threadId));
+  if (replyToMessageId != null) {
+    form.set("reply_parameters", JSON.stringify({ message_id: replyToMessageId, allow_sending_without_reply: true }));
+  }
+  if (caption) form.set("caption", String(caption).slice(0, 1024));
+  form.set(field, new Blob([bytes], { type: mimeType }), fileName);
+  const response = await fetch(`${api}/bot${token()}/${method}`, { method: "POST", body: form });
+  const payload = await response.json();
+  if (!payload.ok) throw new Error(payload.description || method);
+  return payload.result;
+}
+
+export async function sendPhotoFile(chatId, filePath, threadId, replyToMessageId, options = {}) {
+  return sendLocalMedia("sendPhoto", "photo", chatId, filePath, {
+    threadId,
+    replyToMessageId,
+    caption: options.caption,
+    fileName: options.fileName || "photo.jpg",
+    mimeType: options.mimeType || "image/jpeg",
+    bytes: options.bytes,
+  });
+}
+
+export async function sendDocumentFile(chatId, filePath, threadId, replyToMessageId, options = {}) {
+  return sendLocalMedia("sendDocument", "document", chatId, filePath, {
+    threadId,
+    replyToMessageId,
+    caption: options.caption,
+    fileName: options.fileName || "file",
+    mimeType: options.mimeType || "application/octet-stream",
+    bytes: options.bytes,
+  });
+}
+
+export async function sendOutboxFiles(chatId, files, threadId, replyToMessageId) {
+  for (const file of files || []) {
+    if (file.kind === "photo") {
+      await sendPhotoFile(chatId, file.path, threadId, replyToMessageId, {
+        fileName: file.name,
+        mimeType: file.mimeType,
+      });
+    } else {
+      await sendDocumentFile(chatId, file.path, threadId, replyToMessageId, {
+        fileName: file.name,
+        mimeType: file.mimeType,
+      });
+    }
+  }
 }
 
 export async function sendAnswer(chatId, text, threadId, replyToMessageId) {
