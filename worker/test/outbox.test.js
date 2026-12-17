@@ -54,3 +54,16 @@ test("listOutboxFiles returns sorted photos and documents", async () => {
   ]);
   assert.match(outboxInstruction(dir), /outbox/);
 });
+
+test("listOutboxFiles resolves attach.json paths and skips the manifest", async () => {
+  const cwd = await tempDir();
+  const dir = await prepareOutbox(cwd);
+  const photo = join(cwd, "ref.jpg");
+  await writeFile(photo, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+  await writeFile(join(dir, "attach.json"), JSON.stringify({ files: [photo, "/etc/passwd"] }));
+
+  const files = await listOutboxFiles(cwd);
+  assert.deepEqual(files.map((file) => [file.name, file.kind, file.path]), [
+    ["ref.jpg", "photo", photo],
+  ]);
+});
